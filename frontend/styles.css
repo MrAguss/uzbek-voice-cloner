@@ -204,6 +204,10 @@ body {
   color: var(--text);
 }
 
+.dropzone > * {
+  pointer-events: none;
+}
+
 .dropzone-title {
   font-size: 0.875rem;
   font-weight: 600;

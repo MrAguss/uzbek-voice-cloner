@@ -386,5 +386,37 @@ def get_dubbed_video(filename: str):
     return FileResponse(path, media_type="video/mp4", filename=safe_name)
 
 
+_last_git_pull_ts = 0.0
+
+
+@app.middleware("http")
+async def no_cache_and_sync_middleware(request, call_next):
+    global _last_git_pull_ts
+    if (
+        request.method == "GET"
+        and request.url.path in ("/", "/index.html")
+        and os.getenv("AUTO_GIT_PULL", "0") == "1"
+    ):
+        import time
+
+        now = time.monotonic()
+        if now - _last_git_pull_ts > 10.0:
+            _last_git_pull_ts = now
+            try:
+                subprocess.run(
+                    ["git", "-C", str(BASE_DIR), "pull", "--ff-only"],
+                    capture_output=True,
+                    timeout=4,
+                )
+            except Exception:
+                pass
+
+    response = await call_next(request)
+    if request.url.path in ("/", "/index.html", "/app.js", "/styles.css"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+
 if FRONTEND_DIR.exists():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")

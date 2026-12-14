@@ -389,7 +389,24 @@ function setVoiceTab(record) {
 els.tabUploadBtn.onclick = () => setVoiceTab(false);
 els.tabRecordBtn.onclick = () => setVoiceTab(true);
 
-// File upload
+// File upload (drag-and-drop + click)
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => e.preventDefault());
+
+function extractDroppedFile(dt) {
+  if (!dt) return null;
+  if (dt.files && dt.files.length > 0) return dt.files[0];
+  if (dt.items && dt.items.length > 0) {
+    for (const item of dt.items) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) return f;
+      }
+    }
+  }
+  return null;
+}
+
 function handleSelectedFile(file) {
   if (!file) return;
   state.pendingFile = file;
@@ -398,20 +415,39 @@ function handleSelectedFile(file) {
     els.voiceNameInput.value = file.name.replace(/\.[^/.]+$/, "");
   }
   els.uploadVoiceBtn.disabled = false;
+  showToast(`Fayl tanlandi: "${file.name}". Endi "Saqlash" tugmasini bosing.`, "info");
 }
 
 els.voiceFileInput.onchange = (e) => handleSelectedFile(e.target.files[0]);
 
-els.dropzone.ondragover = (e) => {
+["dragenter", "dragover"].forEach((evt) => {
+  els.dropzone.addEventListener(evt, (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    els.dropzone.classList.add("dragover");
+  });
+});
+
+["dragleave", "dragend"].forEach((evt) => {
+  els.dropzone.addEventListener(evt, (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    els.dropzone.classList.remove("dragover");
+  });
+});
+
+els.dropzone.addEventListener("drop", (e) => {
   e.preventDefault();
-  els.dropzone.classList.add("dragover");
-};
-els.dropzone.ondragleave = () => els.dropzone.classList.remove("dragover");
-els.dropzone.ondrop = (e) => {
-  e.preventDefault();
+  e.stopPropagation();
   els.dropzone.classList.remove("dragover");
-  handleSelectedFile(e.dataTransfer.files[0]);
-};
+  const file = extractDroppedFile(e.dataTransfer);
+  if (!file) {
+    showToast("Faylni o'qib bo'lmadi. Qayta tashlab ko'ring yoki ustiga bosib tanlang.", "error");
+    return;
+  }
+  handleSelectedFile(file);
+});
 
 els.uploadVoiceBtn.onclick = async () => {
   if (!state.pendingFile) return;
