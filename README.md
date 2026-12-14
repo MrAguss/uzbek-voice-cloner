@@ -1,17 +1,18 @@
 # Uzbek Voice Cloner 🎙️🇺🇿
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/MrAguss/uzbek-voice-cloner/blob/main/notebooks/uzbek_voice_cloner_colab.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/MrAguss/uzbek-voice-cloner/blob/init-uzbek-voice-cloner/notebooks/uzbek_voice_cloner_colab.ipynb)
+[![Kaggle GPU](https://img.shields.io/badge/Kaggle-30h%2Fhafta%20Bepul%20GPU-20BEFF?logo=kaggle&logoColor=white)](https://github.com/MrAguss/uzbek-voice-cloner/blob/init-uzbek-voice-cloner/notebooks/uzbek_voice_cloner_kaggle.ipynb)
 
 O'zbek tili uchun ochiq kodli **zero-shot ovoz klonlash**, **matndan nutq (TTS)** va **video dublyaj** studiyasi, shuningdek Telegram boti.
 
 ## Imkoniyatlar
 
 - 🗣️ **Ovoz klonlash:** 10–15 soniyalik toza namunadan ovozingizni klonlaydi (fayl yuklash yoki mikrofondan yozish).
-- 📝 **O'zbekcha TTS:** uzun matnlar avtomatik bo'laklanib, bitta audioga birlashtiriladi.
+- 📝 **O'zbekcha TTS:** uzun matnlar avtomatik bo'laklanib, bitta audioga birlashtiriladi (WAV va 192kbps MP3 yuklab olish).
 - 🎬 **Video dublyaj:** videoni o'zbekcha matn/SRT bo'yicha klonlangan ovozda dublyaj qiladi.
 - 🤖 **Telegram bot:** ovozli xabar yuboring, keyin matn yozing — bot shu ovozda javob beradi.
 - 🌐 **Veb-studiya:** FastAPI + oddiy HTML/CSS/JS (ovozlar kutubxonasi, tarix, pleyer).
-- ☁️ **Bepul Colab:** kompyuterda GPU bo'lmasa, Google Colab T4 GPU'da ishlaydi.
+- ☁️ **Bepul GPU:** Google Colab (Google Drive doimiy saqlash + model keshi) va zaxira sifatida Kaggle (haftasiga 30 soat bepul T4 x2 GPU).
 
 **Model:** [`Abduqayum/uzbek-tts-natural-speech-chatterbox`](https://huggingface.co/Abduqayum/uzbek-tts-natural-speech-chatterbox) (Chatterbox TTS asosida). Yuklab bo'lmasa, tizim asosiy Chatterbox modeliga, u ham bo'lmasa **Demo rejim**ga o'tadi (haqiqiy ovoz emas, faqat interfeysni sinash uchun).
 
@@ -34,14 +35,18 @@ uvicorn backend.app:app --host 0.0.0.0 --port 8000
 
 Brauzerda oching: <http://localhost:8000>. Docker uchun `Dockerfile` mavjud.
 
-## Google Colab (bepul T4 GPU)
+## 1-variant: Google Colab (Asosiy — Bepul T4 GPU + Google Drive)
 
-1. Yuqoridagi **Open in Colab** tugmasini bosing.
+1. Yuqoridagi **Open in Colab** tugmasini bosing va sahifani brauzerga **Bookmark** qilib saqlang.
 2. `Runtime → Change runtime type → T4 GPU`.
-3. `Runtime → Run all`.
-4. Katakchada chiqqan `https://….trycloudflare.com` havolani oching.
+3. `Runtime → Run all` (`▶ Выполнить все`) bosing va Google Drive ruxsatini tasdiqlang (ovozlar, audiolar va model keshi saqlanib qoladi).
+4. 4-katakchada chiqqan **🚀 Uzbek Voice Cloner Studiyasini Ochish** tugmasini bosing.
 
-Batafsil va muammolar: [docs/COLAB.md](docs/COLAB.md).
+Batafsil: [docs/COLAB.md](docs/COLAB.md).
+
+## 2-variant: Kaggle (Zaxira — Haftasiga 30 soat bepul T4 x2 GPU)
+
+Colab limiti tugaganda [`notebooks/uzbek_voice_cloner_kaggle.ipynb`](notebooks/uzbek_voice_cloner_kaggle.ipynb) dan foydalaning. Batafsil yo'riqnoma: [docs/KAGGLE.md](docs/KAGGLE.md).
 
 ## Video dublyaj
 
