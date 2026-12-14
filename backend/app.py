@@ -277,17 +277,39 @@ def get_output_audio(filename: str, format: str = "wav"):
         mp3_path = OUTPUTS_DIR / f"{path.stem}.mp3"
         if not mp3_path.exists():
             ffmpeg_bin = shutil.which("ffmpeg")
-            if not ffmpeg_bin:
-                raise HTTPException(
-                    status_code=500,
-                    detail="MP3 formatiga o'tkazish uchun tizimda ffmpeg topilmadi.",
+            success = False
+            if ffmpeg_bin:
+                proc = subprocess.run(
+                    [
+                        ffmpeg_bin, "-y", "-i", str(path),
+                        "-codec:a", "libmp3lame", "-b:a", "192k", "-ar", "44100",
+                        "-af", "aresample=44100,aformat=channel_layouts=stereo",
+                        str(mp3_path)
+                    ],
+                    capture_output=True,
+                    text=True,
                 )
-            proc = subprocess.run(
-                [ffmpeg_bin, "-y", "-i", str(path), "-codec:a", "libmp3lame", "-qscale:a", "2", str(mp3_path)],
-                capture_output=True,
-                text=True,
-            )
-            if proc.returncode != 0 or not mp3_path.exists():
+                if proc.returncode == 0 and mp3_path.exists():
+                    success = True
+
+            if not success:
+                try:
+                    import av
+                    with av.open(str(path)) as container_in, av.open(str(mp3_path), "w", format="mp3") as container_out:
+                        in_stream = container_in.streams.audio[0] if container_in.streams.audio else None
+                        if in_stream:
+                            out_stream = container_out.add_stream("mp3", rate=44100)
+                            out_stream.bit_rate = 192000
+                            for frame in container_in.decode(in_stream):
+                                for pkt in out_stream.encode(frame):
+                                    container_out.mux(pkt)
+                            for pkt in out_stream.encode(None):
+                                container_out.mux(pkt)
+                            success = mp3_path.exists()
+                except Exception as e:
+                    logger.exception("PyAV mp3 conversion failed: %s", e)
+
+            if not success or not mp3_path.exists():
                 raise HTTPException(status_code=500, detail="MP3 konvertatsiyasida xatolik yuz berdi.")
         return FileResponse(mp3_path, media_type="audio/mpeg", filename=f"{path.stem}.mp3")
 
