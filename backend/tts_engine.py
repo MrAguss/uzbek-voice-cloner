@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import random
 import re
 import struct
 import threading
@@ -40,8 +41,13 @@ DEFAULT_MODEL_REPO = os.getenv(
 BASE_MODEL_REPO = "ResembleAI/chatterbox"
 UZBEK_T3_FILENAME = os.getenv("UZBEK_T3_FILENAME", "t3_finetuned_merged.safetensors")
 UZBEK_VOCAB_SIZE = 2454
-MAX_CHUNK_CHARS = int(os.getenv("TTS_MAX_CHUNK_CHARS", "110"))
-CHUNK_PAUSE_SEC = 0.14
+MAX_CHUNK_CHARS = int(os.getenv("TTS_MAX_CHUNK_CHARS", "90"))
+CHUNK_PAUSE_SEC = 0.15
+DEFAULT_TEMPERATURE = 0.8
+# TRAINING.md / inference.py: repetition_penalty < 2.0 triggers AlignmentStreamAnalyzer early-EOS truncation.
+DEFAULT_REPETITION_PENALTY = 2.0
+DEFAULT_MIN_P = 0.05
+DEFAULT_TOP_P = 1.0
 
 
 @dataclass
@@ -57,55 +63,87 @@ class EngineStatus:
 
 
 def _normalize_uzbek_text(text: str) -> str:
-    # Turli apostrof belgilarini standart ASCII apostrofga keltirish
-    text = re.sub(r"[‘’ʼ`´]", "'", text)
+    """O'zbek lotin matnini Chatterbox grapheme tokenizer uchun tozalaydi."""
+    if not text:
+        return ""
+    # Turli apostrof / oʻ / gʻ belgilarini standart ASCII apostrofga keltirish
+    text = re.sub(r"[‘’ʻʼ`´ˈ′]", "'", text)
+    # Qo'shtirnoq va tirelarni standartlashtirish
+    text = re.sub(r"[“”«»]", '"', text)
+    text = re.sub(r"[—–]", "-", text)
+    # Tinish belgisidan keyin bo'shliq tushib qolgan bo'lsa qo'shish (masalan: "yaratildi.Qachon", "deppan.Darsda")
+    # Raqamlar orasidagi nuqta/vergulga (3.14, 10,5) tegmaydi.
+    text = re.sub(r"([.!?,;:…])(?=[^\W\d_])", r"\1 ", text)
+    # Tinish belgisidan oldingi ortiqcha bo'shliqlarni olib tashlash
+    text = re.sub(r"\s+([.!?,;:…])", r"\1", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
-def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> List[str]:
-    """Matnni gaplarga, so'ng vergul/bo'shliq bo'yicha kichik bo'laklarga (<=110 belgi) ajratadi.
+def _pack_parts(parts: List[str], max_chars: int, hard_split: bool = False) -> List[str]:
+    """Bo'laklarni hech bir so'zni tashlab ketmasdan max_chars ichida yig'adi."""
+    packed: List[str] = []
+    cur = ""
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if len(part) > max_chars:
+            if cur:
+                packed.append(cur)
+                cur = ""
+            if hard_split:
+                for idx in range(0, len(part), max_chars):
+                    packed.append(part[idx : idx + max_chars])
+            else:
+                packed.append(part)
+            continue
+        candidate = f"{cur} {part}" if cur else part
+        if len(candidate) <= max_chars:
+            cur = candidate
+        else:
+            if cur:
+                packed.append(cur)
+            cur = part
+    if cur:
+        packed.append(cur)
+    return packed
 
-    Chatterbox T3 uzun (>120 belgi) bo'laklarda o'rtadagi so'zlarni tashlab ketishi mumkin,
-    shuning uchun matn qisqa bo'laklarda ketma-ket sintez qilinib birlashtiriladi.
+
+def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> List[str]:
+    """Matnni gaplarga, uzun gaplarni esa vergul/bo'shliq bo'yicha <=90 belgili bo'laklarga ajratadi.
+
+    Har bir gap alohida saqlanadi va birorta ham so'z tashlab ketilmaydi.
     """
     text = _normalize_uzbek_text(text)
     if not text:
         return []
 
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?…;:])\s+|(?<=[.!?…])(?=[\"'»”)])", text) if s.strip()]
+    max_chars = max(20, int(max_chars))
+    sentences = [
+        s.strip()
+        for s in re.split(r"(?<=[.!?…])\s+|(?<=[.!?…])(?=[\"'»”)])", text)
+        if s.strip()
+    ]
 
-    pieces: List[str] = []
+    chunks: List[str] = []
     for sent in sentences:
         if len(sent) <= max_chars:
-            pieces.append(sent)
+            chunks.append(sent)
             continue
-        # uzun gap: vergul/tire bo'yicha, keyin bo'shliq bo'yicha
-        sub = [p.strip() for p in re.split(r"(?<=[,])\s+|\s+[—–-]\s+", sent) if p.strip()]
-        buf = ""
-        for part in sub:
-            while len(part) > max_chars:
-                cut = part.rfind(" ", 0, max_chars)
-                cut = cut if cut > 0 else max_chars
-                if buf:
-                    pieces.append(buf)
-                    buf = ""
-                pieces.append(part[:cut].strip())
-                part = part[cut:].strip()
-            if buf and len(buf) + 1 + len(part) > max_chars:
-                pieces.append(buf)
-                buf = part
-            else:
-                buf = f"{buf} {part}".strip()
-        if buf:
-            pieces.append(buf)
 
-    # faqat juda qisqa (<25 belgi) bo'laklarni qo'shnisi bilan birlashtirish
-    chunks: List[str] = []
-    for p in pieces:
-        if chunks and (len(chunks[-1]) < 25 or len(p) < 18) and len(chunks[-1]) + 1 + len(p) <= max_chars:
-            chunks[-1] = f"{chunks[-1]} {p}"
-        else:
-            chunks.append(p)
+        # Uzun gap: avval vergul / nuqta-vergul / ikki nuqta / tire bo'yicha
+        clause_parts = [
+            p.strip()
+            for p in re.split(r"(?<=[,;:])\s+|\s+-\s+", sent)
+            if p.strip()
+        ]
+        packed_clauses = _pack_parts(clause_parts, max_chars, hard_split=False)
+        for part in packed_clauses:
+            if len(part) <= max_chars:
+                chunks.append(part)
+            else:
+                chunks.extend(_pack_parts(part.split(), max_chars, hard_split=True))
+
     return chunks
 
 
@@ -122,16 +160,97 @@ def _write_wav_mono16(path: Path, samples, sample_rate: int) -> None:
         wf.writeframes(pcm.tobytes())
 
 
-def _trim_trailing_silence(arr, sr: int, thresh: float = 0.01, keep_sec: float = 0.12):
+def _trim_silence(
+    arr,
+    sr: int,
+    frame_ms: float = 20.0,
+    rms_floor: float = 0.0035,
+    rel_thresh: float = 0.015,
+    keep_lead_sec: float = 0.025,
+    keep_trail_sec: float = 0.14,
+):
+    """Yumshoq undoshlarni (s, sh, h, t, k, r) kesmasdan boshi va oxiridagi ortiqcha sukunatni qirqadi."""
     import numpy as np
 
+    arr = np.asarray(arr, dtype=np.float32)
     if arr.size == 0:
         return arr
-    idx = np.where(np.abs(arr) > thresh)[0]
-    if idx.size == 0:
+
+    # DC offset'ni olib tashlash (bo'lak chegaralarida chertish bo'lmasligi uchun)
+    arr = arr - float(np.mean(arr))
+    peak = float(np.max(np.abs(arr)))
+    if peak < 1e-6:
         return arr
-    end = min(arr.size, int(idx[-1]) + int(sr * keep_sec))
-    return arr[:end]
+
+    frame_len = max(1, int(sr * (frame_ms / 1000.0)))
+    hop = max(1, frame_len // 2)
+    if arr.size <= frame_len:
+        return arr
+
+    thresh = min(0.008, max(rms_floor, peak * rel_thresh))
+    n_frames = 1 + (arr.size - frame_len) // hop
+    active: List[int] = []
+    for idx in range(n_frames):
+        start_i = idx * hop
+        frame = arr[start_i : start_i + frame_len]
+        rms = float(np.sqrt(np.mean(frame * frame)))
+        if rms > thresh:
+            active.append(idx)
+
+    if not active:
+        return arr
+
+    start = max(0, active[0] * hop - int(sr * keep_lead_sec))
+    end = min(arr.size, active[-1] * hop + frame_len + int(sr * keep_trail_sec))
+    return arr[start:end]
+
+
+def _trim_trailing_silence(arr, sr: int, thresh: float = 0.0035, keep_sec: float = 0.14):
+    """Orqaga moslik uchun wrapper."""
+    return _trim_silence(arr, sr, rms_floor=thresh, keep_trail_sec=keep_sec)
+
+
+def _apply_edge_fades(arr, sr: int, fade_in_ms: float = 10.0, fade_out_ms: float = 15.0):
+    """Bo'lak boshi va oxiriga yumshoq kosinus fade qo'llaydi (chertish/shovqinsiz ulash uchun)."""
+    import numpy as np
+
+    arr = np.asarray(arr, dtype=np.float32).copy()
+    if arr.size < 4:
+        return arr
+
+    n_in = min(int(sr * (fade_in_ms / 1000.0)), arr.size // 4)
+    n_out = min(int(sr * (fade_out_ms / 1000.0)), arr.size // 4)
+    if n_in > 1:
+        ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, n_in, dtype=np.float32)))
+        arr[:n_in] *= ramp_in
+    if n_out > 1:
+        ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, n_out, dtype=np.float32)))
+        arr[-n_out:] *= ramp_out
+    return arr
+
+
+def _normalize_peak(arr, target_peak: float = 0.891, max_gain: float = 4.0):
+    """Yakuniy audio balandligini -1 dBFS (0.891) darajasiga me'yorlashtiradi."""
+    import numpy as np
+
+    arr = np.asarray(arr, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    peak = float(np.max(np.abs(arr)))
+    if peak < 1e-4:
+        return arr
+    gain = min(max_gain, target_peak / peak)
+    return np.clip(arr * gain, -1.0, 1.0)
+
+
+def _set_seed(seed: int, torch_mod) -> None:
+    import numpy as np
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch_mod.manual_seed(seed)
+    if torch_mod.cuda.is_available():
+        torch_mod.cuda.manual_seed_all(seed)
 
 
 class UzbekVoiceEngine:
@@ -237,7 +356,10 @@ class UzbekVoiceEngine:
             pass
 
     def _load_uzbek(self, device: str):
-        """Bazaviy ChatterboxTTS + Uzbek merged T3 (vocab 2454) + 2454-token tokenizer."""
+        """Bazaviy ChatterboxTTS + Uzbek merged T3 (vocab 2454) + 2454-token tokenizer.
+
+        Abduqayum/uzbek-tts-natural-speech-chatterbox/inference.py::load_engine bilan mos.
+        """
         from chatterbox.models.t3 import T3
         from chatterbox.models.t3.modules.t3_config import T3Config
         from chatterbox.models.tokenizers import EnTokenizer
@@ -245,7 +367,6 @@ class UzbekVoiceEngine:
         from huggingface_hub import hf_hub_download
         from safetensors.torch import load_file
 
-        torch = self.torch
         logger.info("Uzbek Chatterbox yuklanmoqda (%s) device=%s ...", DEFAULT_MODEL_REPO, device)
 
         t3_file = hf_hub_download(DEFAULT_MODEL_REPO, UZBEK_T3_FILENAME)
@@ -260,14 +381,18 @@ class UzbekVoiceEngine:
         except Exception:
             self.default_reference = None
 
-        # 1. bazaviy dvigatel (s3gen, ve, conds) — CPU'ga yuklab, keyin ko'chiramiz
-        model = ChatterboxTTS.from_pretrained(device=device)
+        # 1. Bazaviy dvigatel (s3gen, ve, conds) — avval CPU'ga yuklab VRAM tejaymiz
+        model = ChatterboxTTS.from_pretrained(device="cpu")
 
-        # 2. yangi T3 (2454 vocab)
-        hp = T3Config(text_tokens_dict_size=UZBEK_VOCAB_SIZE)
+        # 2. Yangi T3 (2454 vocab) — bazaviy hp konfiguratsiyasini saqlab qolamiz
+        hp = getattr(model.t3, "hp", None)
+        if hp is not None:
+            hp.text_tokens_dict_size = UZBEK_VOCAB_SIZE
+        else:
+            hp = T3Config(text_tokens_dict_size=UZBEK_VOCAB_SIZE)
         new_t3 = T3(hp=hp)
 
-        # 3. merged og'irliklar
+        # 3. Merged og'irliklar
         state = load_file(t3_file, device="cpu")
         if "model" in state:  # ba'zi checkpointlar o'ralgan bo'ladi
             state = state["model"][0]
@@ -287,10 +412,16 @@ class UzbekVoiceEngine:
         if new_t3.text_emb.weight.shape[0] != UZBEK_VOCAB_SIZE:
             raise RuntimeError("T3 vocab o'lchami 2454 emas.")
 
-        # 4. almashtirish
+        # 4. Almashtirish va qurilmaga ko'chirish
         old_t3 = model.t3
         model.t3 = new_t3.to(device).eval()
         del old_t3
+        model.s3gen.to(device).eval()
+        model.ve.to(device).eval()
+        if getattr(model, "conds", None) is not None:
+            model.conds = model.conds.to(device)
+        model.device = device
+
         model.tokenizer = EnTokenizer(str(tok_file))
         tok_len = model.tokenizer.tokenizer.get_vocab_size()
         if tok_len != UZBEK_VOCAB_SIZE:
@@ -307,8 +438,11 @@ class UzbekVoiceEngine:
         reference_audio_path: Optional[Path] = None,
         exaggeration: float = 0.5,
         cfg_weight: float = 0.5,
-        temperature: float = 0.7,
-        repetition_penalty: float = 1.2,
+        temperature: float = DEFAULT_TEMPERATURE,
+        repetition_penalty: float = DEFAULT_REPETITION_PENALTY,
+        min_p: float = DEFAULT_MIN_P,
+        top_p: float = DEFAULT_TOP_P,
+        seed: Optional[int] = 42,
     ) -> dict:
         text = (text or "").strip()
         if not text:
@@ -318,15 +452,36 @@ class UzbekVoiceEngine:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         exaggeration = float(max(0.0, min(1.0, exaggeration)))
         cfg_weight = float(max(0.0, min(1.0, cfg_weight)))
+        temperature = float(max(0.1, min(1.5, temperature)))
+        repetition_penalty = float(max(1.0, repetition_penalty))
 
         if self.status.mode == "chatterbox" and self.model is not None:
             return self._synthesize_chatterbox(
-                text, output_path, reference_audio_path, exaggeration, cfg_weight, temperature, repetition_penalty
+                text,
+                output_path,
+                reference_audio_path,
+                exaggeration,
+                cfg_weight,
+                temperature,
+                repetition_penalty,
+                min_p,
+                top_p,
+                seed,
             )
         return self._synthesize_demo(text=text, output_path=output_path, exaggeration=exaggeration)
 
     def _synthesize_chatterbox(
-        self, text, output_path, reference_audio_path, exaggeration, cfg_weight, temperature, repetition_penalty
+        self,
+        text,
+        output_path,
+        reference_audio_path,
+        exaggeration,
+        cfg_weight,
+        temperature,
+        repetition_penalty,
+        min_p=DEFAULT_MIN_P,
+        top_p=DEFAULT_TOP_P,
+        seed: Optional[int] = 42,
     ) -> dict:
         import numpy as np
 
@@ -337,27 +492,44 @@ class UzbekVoiceEngine:
             ref = self.default_reference
 
         chunks = split_text(text)
+        if not chunks:
+            raise ValueError("Matn bo'sh bo'lishi mumkin emas.")
+
         sr = int(getattr(self.model, "sr", 24000))
         pause = np.zeros(int(sr * CHUNK_PAUSE_SEC), dtype=np.float32)
         parts = []
 
         with self._lock:
             for i, chunk in enumerate(chunks):
-                kwargs = dict(
+                if ref is None and getattr(self.model, "conds", None) is None:
+                    raise RuntimeError("Ovoz namunasi kerak (standart ovoz mavjud emas).")
+
+                base_kwargs = dict(
                     exaggeration=exaggeration,
                     cfg_weight=cfg_weight,
                     temperature=float(temperature),
                     repetition_penalty=float(repetition_penalty),
+                    min_p=float(min_p),
+                    top_p=float(top_p),
                 )
                 if ref is not None and i == 0:
-                    kwargs["audio_prompt_path"] = str(ref)  # keyingi bo'laklar conds'ni qayta ishlatadi
-                elif ref is None and getattr(self.model, "conds", None) is None:
-                    raise RuntimeError("Ovoz namunasi kerak (standart ovoz mavjud emas).")
-                wav = self.model.generate(chunk, **kwargs)
-                if isinstance(wav, tuple):
-                    wav = wav[0]
-                arr = wav.squeeze().detach().cpu().numpy().astype(np.float32)
-                arr = _trim_trailing_silence(arr, sr)
+                    base_kwargs["audio_prompt_path"] = str(ref)  # keyingi bo'laklar conds'ni qayta ishlatadi
+
+                arr = self._generate_chunk(chunk, base_kwargs, sr, seed=(seed + i if seed is not None else None))
+
+                # Agar early-EOS sababli juda qisqa/bo'sh audio chiqsa, yuqoriroq repetition_penalty bilan 1 marta qayta urinamiz
+                if arr.size < int(sr * 0.12) and len(chunk) >= 8:
+                    retry_kwargs = dict(base_kwargs)
+                    retry_kwargs.pop("audio_prompt_path", None)
+                    retry_kwargs["repetition_penalty"] = max(float(repetition_penalty), 2.0) + 0.2
+                    retry_arr = self._generate_chunk(
+                        chunk, retry_kwargs, sr, seed=(seed + i + 1000 if seed is not None else None)
+                    )
+                    if retry_arr.size > arr.size:
+                        arr = retry_arr
+
+                arr = _trim_silence(arr, sr)
+                arr = _apply_edge_fades(arr, sr)
                 if arr.size:
                     if parts:
                         parts.append(pause)
@@ -366,7 +538,7 @@ class UzbekVoiceEngine:
 
         if not parts:
             raise RuntimeError("Model bo'sh audio qaytardi.")
-        full = np.concatenate(parts)
+        full = _normalize_peak(np.concatenate(parts))
         _write_wav_mono16(output_path, full, sr)
         return {
             "sample_rate": sr,
@@ -374,6 +546,17 @@ class UzbekVoiceEngine:
             "engine": "chatterbox" if self.status.variant == "uzbek" else "chatterbox-base",
             "chunks": len(chunks),
         }
+
+    def _generate_chunk(self, chunk: str, kwargs: dict, sr: int, seed: Optional[int]):
+        import numpy as np
+
+        if seed is not None and self.torch is not None:
+            _set_seed(seed, self.torch)
+        with self.torch.no_grad():
+            wav = self.model.generate(chunk, **kwargs)
+        if isinstance(wav, tuple):
+            wav = wav[0]
+        return wav.squeeze().detach().cpu().numpy().astype(np.float32)
 
     @staticmethod
     def _synthesize_demo(text: str, output_path: Path, exaggeration: float = 0.5) -> dict:
