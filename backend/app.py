@@ -260,17 +260,37 @@ def delete_history_item(item_id: str):
         raise HTTPException(status_code=404, detail="Tarix yozuvi topilmadi.")
 
     (OUTPUTS_DIR / target["filename"]).unlink(missing_ok=True)
+    (OUTPUTS_DIR / f"{Path(target['filename']).stem}.mp3").unlink(missing_ok=True)
     history = [h for h in history if h["id"] != item_id]
     _write_json(HISTORY_META_FILE, history)
     return {"deleted": item_id}
 
 
 @app.get("/api/audio/{filename}")
-def get_output_audio(filename: str):
+def get_output_audio(filename: str, format: str = "wav"):
     safe_name = Path(filename).name
     path = OUTPUTS_DIR / safe_name
     if not path.exists():
         raise HTTPException(status_code=404, detail="Audio fayl topilmadi.")
+
+    if format.lower().strip() == "mp3":
+        mp3_path = OUTPUTS_DIR / f"{path.stem}.mp3"
+        if not mp3_path.exists():
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if not ffmpeg_bin:
+                raise HTTPException(
+                    status_code=500,
+                    detail="MP3 formatiga o'tkazish uchun tizimda ffmpeg topilmadi.",
+                )
+            proc = subprocess.run(
+                [ffmpeg_bin, "-y", "-i", str(path), "-codec:a", "libmp3lame", "-qscale:a", "2", str(mp3_path)],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0 or not mp3_path.exists():
+                raise HTTPException(status_code=500, detail="MP3 konvertatsiyasida xatolik yuz berdi.")
+        return FileResponse(mp3_path, media_type="audio/mpeg", filename=f"{path.stem}.mp3")
+
     return FileResponse(path, media_type="audio/wav", filename=safe_name)
 
 

@@ -48,6 +48,7 @@ const els = {
   playerSub: document.getElementById("playerSub"),
   audioPlayer: document.getElementById("audioPlayer"),
   downloadAudioLink: document.getElementById("downloadAudioLink"),
+  downloadMp3Link: document.getElementById("downloadMp3Link"),
   historyList: document.getElementById("historyList"),
   historyCount: document.getElementById("historyCount"),
 };
@@ -338,6 +339,13 @@ function renderHistory() {
     dlLink.textContent = "WAV";
     dlLink.style.textDecoration = "none";
 
+    const dlMp3Link = document.createElement("a");
+    dlMp3Link.className = "icon-btn";
+    dlMp3Link.href = `api/audio/${encodeURIComponent(item.filename)}?format=mp3`;
+    dlMp3Link.download = item.filename.replace(/\.wav$/i, ".mp3");
+    dlMp3Link.textContent = "MP3";
+    dlMp3Link.style.textDecoration = "none";
+
     const delBtn = document.createElement("button");
     delBtn.type = "button";
     delBtn.className = "icon-btn danger";
@@ -352,7 +360,7 @@ function renderHistory() {
       }
     };
 
-    actions.append(playBtn, dlLink, delBtn);
+    actions.append(playBtn, dlLink, dlMp3Link, delBtn);
     row.append(info, actions);
     els.historyList.appendChild(row);
   }
@@ -366,6 +374,10 @@ function playOutputItem(item) {
   els.audioPlayer.src = url;
   els.downloadAudioLink.href = url;
   els.downloadAudioLink.download = item.filename;
+  if (els.downloadMp3Link) {
+    els.downloadMp3Link.href = `${url}?format=mp3`;
+    els.downloadMp3Link.download = item.filename.replace(/\.wav$/i, ".mp3");
+  }
   els.audioPlayer.play().catch(() => {});
 }
 
