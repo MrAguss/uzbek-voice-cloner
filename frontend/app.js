@@ -8,6 +8,9 @@ const state = {
   recordChunks: [],
   recordTimerId: null,
   recordSeconds: 0,
+  previewAudio: null,
+  previewVoiceId: null,
+  previewPaused: false,
 };
 
 const els = {
@@ -109,6 +112,25 @@ async function fetchHealth() {
   }
 }
 
+function stopPreviewAudio() {
+  if (state.previewAudio) {
+    state.previewAudio.pause();
+    state.previewAudio.currentTime = 0;
+  }
+  state.previewAudio = null;
+  state.previewVoiceId = null;
+  state.previewPaused = false;
+}
+
+function setSelectedVoice(voiceId) {
+  state.selectedVoiceId = voiceId;
+  try {
+    localStorage.setItem("uzvc_selected_voice", voiceId || "__default__");
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
 async function fetchVoices() {
   let data = {};
   try {
@@ -117,6 +139,26 @@ async function fetchVoices() {
     showToast(err.message, "error");
   }
   state.voices = data.voices || [];
+
+  let savedChoice = null;
+  try {
+    savedChoice = localStorage.getItem("uzvc_selected_voice");
+  } catch {
+    /* ignore */
+  }
+
+  if (state.selectedVoiceId && state.voices.some((v) => v.id === state.selectedVoiceId)) {
+    // keep current selection
+  } else if (savedChoice === "__default__") {
+    state.selectedVoiceId = null;
+  } else if (savedChoice && state.voices.some((v) => v.id === savedChoice)) {
+    state.selectedVoiceId = savedChoice;
+  } else if (state.voices.length > 0) {
+    state.selectedVoiceId = state.voices[0].id;
+  } else {
+    state.selectedVoiceId = null;
+  }
+
   renderVoices();
 }
 
@@ -141,13 +183,16 @@ function renderVoices() {
 
   els.voicesList.innerHTML = "";
   for (const voice of state.voices) {
+    const isSelected = state.selectedVoiceId === voice.id;
+    const isPreviewing = state.previewVoiceId === voice.id && state.previewAudio;
+
     const item = document.createElement("div");
-    item.className = `voice-item ${state.selectedVoiceId === voice.id ? "selected" : ""}`;
+    item.className = `voice-item ${isSelected ? "selected" : ""}`;
     item.tabIndex = 0;
     item.setAttribute("role", "button");
-    item.setAttribute("aria-pressed", String(state.selectedVoiceId === voice.id));
+    item.setAttribute("aria-pressed", String(isSelected));
     const choose = () => {
-      state.selectedVoiceId = voice.id;
+      setSelectedVoice(voice.id);
       renderVoices();
     };
     item.onclick = choose;
@@ -161,9 +206,10 @@ function renderVoices() {
     const info = document.createElement("div");
     info.className = "voice-info";
     const dur = voice.duration ? `${voice.duration}s` : `${voice.size_kb} KB`;
+    const badge = isSelected ? " • ✓ Tanlangan" : "";
     info.innerHTML = `
       <div class="voice-name">${escapeHtml(voice.name)}</div>
-      <div class="voice-meta">${dur}</div>
+      <div class="voice-meta">${dur}${badge}</div>
     `;
 
     const actions = document.createElement("div");
@@ -172,12 +218,61 @@ function renderVoices() {
     const playBtn = document.createElement("button");
     playBtn.type = "button";
     playBtn.className = "icon-btn";
-    playBtn.textContent = "Tinglash";
+    if (isPreviewing) {
+      playBtn.textContent = state.previewPaused ? "Davom ettirish" : "Pauza";
+    } else {
+      playBtn.textContent = "Tinglash";
+    }
     playBtn.onclick = (e) => {
       e.stopPropagation();
+      if (state.previewVoiceId === voice.id && state.previewAudio) {
+        if (state.previewPaused) {
+          state.previewAudio.play().catch(() => showToast("Audioni ijro etib bo'lmadi.", "error"));
+          state.previewPaused = false;
+        } else {
+          state.previewAudio.pause();
+          state.previewPaused = true;
+        }
+        renderVoices();
+        return;
+      }
+
+      stopPreviewAudio();
       const audio = new Audio(`api/voices/file/${encodeURIComponent(voice.filename)}`);
-      audio.play().catch(() => showToast("Audioni ijro etib bo'lmadi.", "error"));
+      state.previewAudio = audio;
+      state.previewVoiceId = voice.id;
+      state.previewPaused = false;
+      audio.onended = () => {
+        stopPreviewAudio();
+        renderVoices();
+      };
+      audio.onerror = () => {
+        stopPreviewAudio();
+        renderVoices();
+        showToast("Audioni ijro etib bo'lmadi.", "error");
+      };
+      audio.play().catch(() => {
+        stopPreviewAudio();
+        renderVoices();
+        showToast("Audioni ijro etib bo'lmadi.", "error");
+      });
+      renderVoices();
     };
+
+    actions.append(playBtn);
+
+    if (isPreviewing) {
+      const stopBtn = document.createElement("button");
+      stopBtn.type = "button";
+      stopBtn.className = "icon-btn";
+      stopBtn.textContent = "To'xtatish";
+      stopBtn.onclick = (e) => {
+        e.stopPropagation();
+        stopPreviewAudio();
+        renderVoices();
+      };
+      actions.append(stopBtn);
+    }
 
     const delBtn = document.createElement("button");
     delBtn.type = "button";
@@ -186,15 +281,16 @@ function renderVoices() {
     delBtn.onclick = async (e) => {
       e.stopPropagation();
       try {
+        if (state.previewVoiceId === voice.id) stopPreviewAudio();
         await api(`api/voices/${encodeURIComponent(voice.id)}`, { method: "DELETE" }, "O'chirishda xatolik");
-        if (state.selectedVoiceId === voice.id) state.selectedVoiceId = null;
+        if (state.selectedVoiceId === voice.id) setSelectedVoice(null);
         await fetchVoices();
       } catch (err) {
         showToast(err.message, "error");
       }
     };
 
-    actions.append(playBtn, delBtn);
+    actions.append(delBtn);
     item.append(info, actions);
     els.voicesList.appendChild(item);
   }
@@ -328,7 +424,7 @@ els.uploadVoiceBtn.onclick = async () => {
   try {
     const data = await api("api/voices", { method: "POST", body: form }, "Yuklashda xatolik");
 
-    state.selectedVoiceId = data.voice.id;
+    setSelectedVoice(data.voice.id);
     state.pendingFile = null;
     els.voiceNameInput.value = "";
     els.voiceFileInput.value = "";
@@ -403,7 +499,7 @@ els.saveRecordedBtn.onclick = async () => {
   els.saveRecordedBtn.disabled = true;
   try {
     const data = await api("api/voices", { method: "POST", body: form }, "Saqlashda xatolik");
-    state.selectedVoiceId = data.voice.id;
+    setSelectedVoice(data.voice.id);
     state.recordedBlob = null;
     els.recordedVoiceName.value = "";
     els.recordTimer.textContent = "00:00";
@@ -416,7 +512,7 @@ els.saveRecordedBtn.onclick = async () => {
 };
 
 els.clearVoiceSelectionBtn.onclick = () => {
-  state.selectedVoiceId = null;
+  setSelectedVoice(null);
   renderVoices();
 };
 
