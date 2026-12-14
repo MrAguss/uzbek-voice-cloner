@@ -40,8 +40,8 @@ DEFAULT_MODEL_REPO = os.getenv(
 BASE_MODEL_REPO = "ResembleAI/chatterbox"
 UZBEK_T3_FILENAME = os.getenv("UZBEK_T3_FILENAME", "t3_finetuned_merged.safetensors")
 UZBEK_VOCAB_SIZE = 2454
-MAX_CHUNK_CHARS = int(os.getenv("TTS_MAX_CHUNK_CHARS", "220"))
-CHUNK_PAUSE_SEC = 0.18
+MAX_CHUNK_CHARS = int(os.getenv("TTS_MAX_CHUNK_CHARS", "110"))
+CHUNK_PAUSE_SEC = 0.14
 
 
 @dataclass
@@ -56,13 +56,19 @@ class EngineStatus:
     variant: str = ""  # "uzbek" | "base" | "demo"
 
 
-def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> List[str]:
-    """Matnni gaplarga, so'ng kerak bo'lsa vergul/bo'shliq bo'yicha bo'laklarga ajratadi.
+def _normalize_uzbek_text(text: str) -> str:
+    # Turli apostrof belgilarini standart ASCII apostrofga keltirish
+    text = re.sub(r"[‘’ʼ`´]", "'", text)
+    return re.sub(r"\s+", " ", text).strip()
 
-    Bitta ``generate()`` chaqiruvi ~1000 speech token bilan cheklangan, shuning uchun
-    uzun matn bo'laklab sintez qilinadi.
+
+def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> List[str]:
+    """Matnni gaplarga, so'ng vergul/bo'shliq bo'yicha kichik bo'laklarga (<=110 belgi) ajratadi.
+
+    Chatterbox T3 uzun (>120 belgi) bo'laklarda o'rtadagi so'zlarni tashlab ketishi mumkin,
+    shuning uchun matn qisqa bo'laklarda ketma-ket sintez qilinib birlashtiriladi.
     """
-    text = re.sub(r"\s+", " ", text).strip()
+    text = _normalize_uzbek_text(text)
     if not text:
         return []
 
@@ -73,8 +79,8 @@ def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> List[str]:
         if len(sent) <= max_chars:
             pieces.append(sent)
             continue
-        # uzun gap: vergul bo'yicha, keyin bo'shliq bo'yicha
-        sub = [p.strip() for p in re.split(r"(?<=[,])\s+", sent) if p.strip()]
+        # uzun gap: vergul/tire bo'yicha, keyin bo'shliq bo'yicha
+        sub = [p.strip() for p in re.split(r"(?<=[,])\s+|\s+[—–-]\s+", sent) if p.strip()]
         buf = ""
         for part in sub:
             while len(part) > max_chars:
@@ -93,10 +99,10 @@ def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> List[str]:
         if buf:
             pieces.append(buf)
 
-    # juda qisqa bo'laklarni qo'shnisi bilan birlashtirish
+    # faqat juda qisqa (<25 belgi) bo'laklarni qo'shnisi bilan birlashtirish
     chunks: List[str] = []
     for p in pieces:
-        if chunks and (len(chunks[-1]) < 40 or len(p) < 15) and len(chunks[-1]) + 1 + len(p) <= max_chars:
+        if chunks and (len(chunks[-1]) < 25 or len(p) < 18) and len(chunks[-1]) + 1 + len(p) <= max_chars:
             chunks[-1] = f"{chunks[-1]} {p}"
         else:
             chunks.append(p)
