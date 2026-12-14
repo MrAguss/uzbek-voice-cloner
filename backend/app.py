@@ -428,20 +428,29 @@ def get_dubbed_video(filename: str):
     return FileResponse(path, media_type="video/mp4", filename=safe_name)
 
 
+import time as _time
+
 _last_git_pull_ts = 0.0
+_last_activity_ts = _time.monotonic()
+
+
+@app.get("/api/idle")
+def get_idle_status():
+    return {"idle_seconds": round(_time.monotonic() - _last_activity_ts, 1)}
 
 
 @app.middleware("http")
 async def no_cache_and_sync_middleware(request, call_next):
-    global _last_git_pull_ts
+    global _last_git_pull_ts, _last_activity_ts
+    if request.url.path not in ("/api/idle", "/api/health"):
+        _last_activity_ts = _time.monotonic()
+
     if (
         request.method == "GET"
         and request.url.path in ("/", "/index.html")
         and os.getenv("AUTO_GIT_PULL", "0") == "1"
     ):
-        import time
-
-        now = time.monotonic()
+        now = _time.monotonic()
         if now - _last_git_pull_ts > 10.0:
             _last_git_pull_ts = now
             try:
