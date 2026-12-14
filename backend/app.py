@@ -23,7 +23,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("uzbek_voice_cloner.api")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-STORAGE_DIR = BASE_DIR / "storage"
+STORAGE_DIR = Path(os.getenv("STORAGE_DIR", str(BASE_DIR / "storage")))
 VOICES_DIR = STORAGE_DIR / "voices"
 OUTPUTS_DIR = STORAGE_DIR / "outputs"
 DUB_DIR = STORAGE_DIR / "dub"
