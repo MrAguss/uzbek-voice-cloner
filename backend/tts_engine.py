@@ -43,7 +43,10 @@ UZBEK_T3_FILENAME = os.getenv("UZBEK_T3_FILENAME", "t3_finetuned_merged.safetens
 UZBEK_VOCAB_SIZE = 2454
 MAX_CHUNK_CHARS = int(os.getenv("TTS_MAX_CHUNK_CHARS", "90"))
 CHUNK_PAUSE_SEC = 0.15
-DEFAULT_TEMPERATURE = 0.8
+# Oddiy, sokin va barqaror o'zbekcha talaffuz uchun standart qiymatlar
+DEFAULT_EXAGGERATION = 0.20
+DEFAULT_CFG_WEIGHT = 0.65
+DEFAULT_TEMPERATURE = 0.55
 # TRAINING.md / inference.py: repetition_penalty < 2.0 triggers AlignmentStreamAnalyzer early-EOS truncation.
 DEFAULT_REPETITION_PENALTY = 2.0
 DEFAULT_MIN_P = 0.05
@@ -62,14 +65,194 @@ class EngineStatus:
     variant: str = ""  # "uzbek" | "base" | "demo"
 
 
+@dataclass
+class TextSegment:
+    text: str
+    kind: str  # "plain" | "emphasis" | "emotion"
+    emotion: Optional[str] = None
+    exaggeration: float = DEFAULT_EXAGGERATION
+    cfg_weight: float = DEFAULT_CFG_WEIGHT
+    temperature: float = DEFAULT_TEMPERATURE
+    speed: float = 1.0
+    gain_db: float = 0.0
+    lead_pause_sec: float = 0.0
+
+
+# [ohang] teglari uchun akustik va Chatterbox profillari
+_EMOTION_PROFILES: dict[str, dict[str, float]] = {
+    # Quvnoq / kulib
+    "kulib": {"exaggeration": 0.70, "cfg_weight": 0.40, "temperature": 0.68, "speed": 1.05, "gain_db": 0.6},
+    "kulgi": {"exaggeration": 0.70, "cfg_weight": 0.40, "temperature": 0.68, "speed": 1.05, "gain_db": 0.6},
+    "xursand": {"exaggeration": 0.68, "cfg_weight": 0.42, "temperature": 0.66, "speed": 1.04, "gain_db": 0.6},
+    "quvnoq": {"exaggeration": 0.68, "cfg_weight": 0.42, "temperature": 0.66, "speed": 1.05, "gain_db": 0.6},
+    "shod": {"exaggeration": 0.66, "cfg_weight": 0.42, "temperature": 0.65, "speed": 1.04, "gain_db": 0.5},
+    "baxtli": {"exaggeration": 0.65, "cfg_weight": 0.42, "temperature": 0.65, "speed": 1.03, "gain_db": 0.5},
+    "tabassum": {"exaggeration": 0.50, "cfg_weight": 0.50, "temperature": 0.60, "speed": 1.02, "gain_db": 0.3},
+    # Yig'lab / g'amgin
+    "yig'lab": {"exaggeration": 0.58, "cfg_weight": 0.38, "temperature": 0.65, "speed": 0.88, "gain_db": -0.5},
+    "yiglab": {"exaggeration": 0.58, "cfg_weight": 0.38, "temperature": 0.65, "speed": 0.88, "gain_db": -0.5},
+    "g'amgin": {"exaggeration": 0.52, "cfg_weight": 0.42, "temperature": 0.60, "speed": 0.89, "gain_db": -0.6},
+    "gamgin": {"exaggeration": 0.52, "cfg_weight": 0.42, "temperature": 0.60, "speed": 0.89, "gain_db": -0.6},
+    "qayg'uli": {"exaggeration": 0.52, "cfg_weight": 0.42, "temperature": 0.60, "speed": 0.89, "gain_db": -0.6},
+    "qayguli": {"exaggeration": 0.52, "cfg_weight": 0.42, "temperature": 0.60, "speed": 0.89, "gain_db": -0.6},
+    "afsus": {"exaggeration": 0.42, "cfg_weight": 0.48, "temperature": 0.58, "speed": 0.91, "gain_db": -0.5},
+    "alamli": {"exaggeration": 0.56, "cfg_weight": 0.40, "temperature": 0.62, "speed": 0.90, "gain_db": -0.3},
+    # Xomush / sokin / xafa
+    "xomush": {"exaggeration": 0.10, "cfg_weight": 0.75, "temperature": 0.45, "speed": 0.90, "gain_db": -1.0},
+    "xafa": {"exaggeration": 0.16, "cfg_weight": 0.70, "temperature": 0.48, "speed": 0.91, "gain_db": -0.8},
+    "charchagan": {"exaggeration": 0.08, "cfg_weight": 0.76, "temperature": 0.45, "speed": 0.88, "gain_db": -1.2},
+    "sokin": {"exaggeration": 0.12, "cfg_weight": 0.74, "temperature": 0.46, "speed": 0.93, "gain_db": -0.6},
+    "tinch": {"exaggeration": 0.12, "cfg_weight": 0.74, "temperature": 0.46, "speed": 0.94, "gain_db": -0.5},
+    "mayin": {"exaggeration": 0.15, "cfg_weight": 0.70, "temperature": 0.48, "speed": 0.94, "gain_db": -0.8},
+    "sekin": {"exaggeration": 0.15, "cfg_weight": 0.72, "temperature": 0.48, "speed": 0.87, "gain_db": -0.3},
+    # Aralash (kulib-yig'lab)
+    "kulib-yig'lab": {"exaggeration": 0.72, "cfg_weight": 0.36, "temperature": 0.72, "speed": 0.95, "gain_db": 0.2},
+    "kulib-yiglab": {"exaggeration": 0.72, "cfg_weight": 0.36, "temperature": 0.72, "speed": 0.95, "gain_db": 0.2},
+    # Hayajon / tez
+    "hayajon": {"exaggeration": 0.78, "cfg_weight": 0.38, "temperature": 0.70, "speed": 1.07, "gain_db": 0.8},
+    "hayajonlanib": {"exaggeration": 0.78, "cfg_weight": 0.38, "temperature": 0.70, "speed": 1.07, "gain_db": 0.8},
+    "shoshilib": {"exaggeration": 0.65, "cfg_weight": 0.42, "temperature": 0.65, "speed": 1.10, "gain_db": 0.5},
+    "tez": {"exaggeration": 0.40, "cfg_weight": 0.55, "temperature": 0.58, "speed": 1.12, "gain_db": 0.2},
+    # Jahldor / qattiq
+    "jahldor": {"exaggeration": 0.85, "cfg_weight": 0.32, "temperature": 0.68, "speed": 1.06, "gain_db": 1.8},
+    "g'azab": {"exaggeration": 0.85, "cfg_weight": 0.32, "temperature": 0.68, "speed": 1.06, "gain_db": 1.8},
+    "gazab": {"exaggeration": 0.85, "cfg_weight": 0.32, "temperature": 0.68, "speed": 1.06, "gain_db": 1.8},
+    "qattiq": {"exaggeration": 0.72, "cfg_weight": 0.40, "temperature": 0.62, "speed": 1.02, "gain_db": 1.5},
+    "baqirib": {"exaggeration": 0.92, "cfg_weight": 0.30, "temperature": 0.72, "speed": 1.08, "gain_db": 2.4},
+    "keskin": {"exaggeration": 0.70, "cfg_weight": 0.42, "temperature": 0.60, "speed": 1.04, "gain_db": 1.4},
+    "asabiy": {"exaggeration": 0.78, "cfg_weight": 0.36, "temperature": 0.68, "speed": 1.06, "gain_db": 1.3},
+    # Pichirlab / past
+    "pichirlab": {"exaggeration": 0.08, "cfg_weight": 0.78, "temperature": 0.45, "speed": 0.92, "gain_db": -4.5},
+    "shivirlab": {"exaggeration": 0.08, "cfg_weight": 0.78, "temperature": 0.45, "speed": 0.92, "gain_db": -4.5},
+    "past": {"exaggeration": 0.10, "cfg_weight": 0.76, "temperature": 0.46, "speed": 0.93, "gain_db": -3.5},
+    "ohista": {"exaggeration": 0.12, "cfg_weight": 0.74, "temperature": 0.46, "speed": 0.92, "gain_db": -2.0},
+    # Hayrat / savol
+    "hayrat": {"exaggeration": 0.62, "cfg_weight": 0.42, "temperature": 0.66, "speed": 1.02, "gain_db": 0.5},
+    "hayratlanib": {"exaggeration": 0.62, "cfg_weight": 0.42, "temperature": 0.66, "speed": 1.02, "gain_db": 0.5},
+    "ajablanib": {"exaggeration": 0.58, "cfg_weight": 0.44, "temperature": 0.64, "speed": 1.01, "gain_db": 0.4},
+    "shok": {"exaggeration": 0.72, "cfg_weight": 0.38, "temperature": 0.68, "speed": 1.03, "gain_db": 0.8},
+    "savol": {"exaggeration": 0.48, "cfg_weight": 0.48, "temperature": 0.60, "speed": 1.00, "gain_db": 0.3},
+    # Jiddiy / rasmiy
+    "jiddiy": {"exaggeration": 0.16, "cfg_weight": 0.72, "temperature": 0.48, "speed": 0.97, "gain_db": 0.6},
+    "rasmiy": {"exaggeration": 0.14, "cfg_weight": 0.74, "temperature": 0.46, "speed": 0.98, "gain_db": 0.4},
+    "qat'iy": {"exaggeration": 0.28, "cfg_weight": 0.68, "temperature": 0.50, "speed": 0.98, "gain_db": 1.0},
+    "qatiy": {"exaggeration": 0.28, "cfg_weight": 0.68, "temperature": 0.50, "speed": 0.98, "gain_db": 1.0},
+}
+
+
+def _resolve_emotion_profile(tag: str) -> dict[str, float]:
+    """[kulib], [xomush], [kulib-yig'lab] kabi tegni mos parametrlarga o'giradi."""
+    norm = re.sub(r"[‘’ʻʼ`´ˈ′]", "'", tag).strip().lower()
+    norm = re.sub(r"\s+", " ", norm)
+    if norm in _EMOTION_PROFILES:
+        return dict(_EMOTION_PROFILES[norm])
+
+    # Qo'shma teglar: "kulib-yig'lab", "sekin, xomush", "xursand va tez"
+    tokens = [t.strip() for t in re.split(r"[-,+/&]+|\s+(?:va|bilan)\s+|\s+", norm) if t.strip()]
+    matched = [_EMOTION_PROFILES[t] for t in tokens if t in _EMOTION_PROFILES]
+    if matched:
+        keys = ("exaggeration", "cfg_weight", "temperature", "speed", "gain_db")
+        return {k: round(sum(m[k] for m in matched) / len(matched), 3) for k in keys}
+
+    # Noma'lum maxsus ohang tegi uchun o'rtacha ifodali profil
+    return {"exaggeration": 0.55, "cfg_weight": 0.45, "temperature": 0.64, "speed": 1.0, "gain_db": 0.2}
+
+
+def parse_expressive_segments(
+    text: str,
+    base_exaggeration: float = DEFAULT_EXAGGERATION,
+    base_cfg_weight: float = DEFAULT_CFG_WEIGHT,
+    base_temperature: float = DEFAULT_TEMPERATURE,
+) -> List[TextSegment]:
+    """Matndagi qo'shtirnoq va [ohang] teglarini ajratadi.
+
+    Qoidalar:
+      1. ``"Gap [kulib]"`` / ``«Gap [xomush]»`` -> [ohang] o'qilmaydi, shu ohang profilida sintez qilinadi.
+      2. ``"Gap"`` (ichida [ ] yo'q) -> qo'shimcha ohang/hayajon qo'shilmaydi, faqat aniq urg'u beriladi.
+      3. Oddiy matn -> foydalanuvchi tanlagan oddiy/sokin ohangda sintez qilinadi.
+    """
+    if not text or not text.strip():
+        return []
+
+    # Qo'shtirnoq turlarini standartlashtirish (apostroflarga tegmasdan)
+    normalized = re.sub(r"[“”«»]", '"', text)
+    segments: List[TextSegment] = []
+
+    quote_pattern = re.compile(r'"([^"]+)"')
+    pos = 0
+    for match in quote_pattern.finditer(normalized):
+        before = normalized[pos : match.start()].strip()
+        if before:
+            segments.append(
+                TextSegment(
+                    text=before,
+                    kind="plain",
+                    exaggeration=base_exaggeration,
+                    cfg_weight=base_cfg_weight,
+                    temperature=base_temperature,
+                )
+            )
+
+        inner = match.group(1).strip()
+        tag_match = re.search(r"\[\s*([^\[\]]+?)\s*\]\s*$", inner)
+        if tag_match:
+            emotion_tag = tag_match.group(1).strip()
+            spoken = inner[: tag_match.start()].strip()
+            if spoken:
+                prof = _resolve_emotion_profile(emotion_tag)
+                segments.append(
+                    TextSegment(
+                        text=spoken,
+                        kind="emotion",
+                        emotion=emotion_tag,
+                        exaggeration=prof["exaggeration"],
+                        cfg_weight=prof["cfg_weight"],
+                        temperature=prof["temperature"],
+                        speed=prof["speed"],
+                        gain_db=prof["gain_db"],
+                        lead_pause_sec=0.06,
+                    )
+                )
+        else:
+            # Oddiy qo'shtirnoq: qo'shimcha ohang/hayajonsiz, faqat aniq urg'u
+            if inner:
+                segments.append(
+                    TextSegment(
+                        text=inner,
+                        kind="emphasis",
+                        exaggeration=base_exaggeration,
+                        cfg_weight=min(0.75, base_cfg_weight + 0.05),
+                        temperature=max(0.45, base_temperature - 0.05),
+                        speed=0.96,
+                        gain_db=1.8,
+                        lead_pause_sec=0.07,
+                    )
+                )
+        pos = match.end()
+
+    tail = normalized[pos:].strip()
+    if tail:
+        segments.append(
+            TextSegment(
+                text=tail,
+                kind="plain",
+                exaggeration=base_exaggeration,
+                cfg_weight=base_cfg_weight,
+                temperature=base_temperature,
+            )
+        )
+
+    return segments
+
+
 def _normalize_uzbek_text(text: str) -> str:
     """O'zbek lotin matnini Chatterbox grapheme tokenizer uchun tozalaydi."""
     if not text:
         return ""
     # Turli apostrof / oʻ / gʻ belgilarini standart ASCII apostrofga keltirish
     text = re.sub(r"[‘’ʻʼ`´ˈ′]", "'", text)
-    # Qo'shtirnoq va tirelarni standartlashtirish
-    text = re.sub(r"[“”«»]", '"', text)
+    # Qo'shtirnoqlarni olib tashlash va tirelarni standartlashtirish
+    text = re.sub(r'[“”«»"]', "", text)
     text = re.sub(r"[—–]", "-", text)
     # Tinish belgisidan keyin bo'shliq tushib qolgan bo'lsa qo'shish (masalan: "yaratildi.Qachon", "deppan.Darsda")
     # Raqamlar orasidagi nuqta/vergulga (3.14, 10,5) tegmaydi.
@@ -436,8 +619,8 @@ class UzbekVoiceEngine:
         text: str,
         output_path: Path,
         reference_audio_path: Optional[Path] = None,
-        exaggeration: float = 0.5,
-        cfg_weight: float = 0.5,
+        exaggeration: float = DEFAULT_EXAGGERATION,
+        cfg_weight: float = DEFAULT_CFG_WEIGHT,
         temperature: float = DEFAULT_TEMPERATURE,
         repetition_penalty: float = DEFAULT_REPETITION_PENALTY,
         min_p: float = DEFAULT_MIN_P,
@@ -470,6 +653,56 @@ class UzbekVoiceEngine:
             )
         return self._synthesize_demo(text=text, output_path=output_path, exaggeration=exaggeration)
 
+    @staticmethod
+    def _apply_tempo_and_gain(arr, sr: int, speed: float = 1.0, gain_db: float = 0.0):
+        """Ohang/urg'u uchun pitch'ni buzmasdan tezlik (ffmpeg atempo) va balandlikni moslaydi."""
+        import shutil
+        import subprocess
+        import tempfile
+        import numpy as np
+
+        arr = np.asarray(arr, dtype=np.float32)
+        if arr.size == 0:
+            return arr
+
+        if abs(speed - 1.0) >= 0.02:
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if ffmpeg_bin:
+                clamped = max(0.75, min(1.35, float(speed)))
+                try:
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        in_wav = Path(tmpdir) / "in.wav"
+                        out_wav = Path(tmpdir) / "out.wav"
+                        _write_wav_mono16(in_wav, arr, sr)
+                        proc = subprocess.run(
+                            [
+                                ffmpeg_bin,
+                                "-y",
+                                "-i",
+                                str(in_wav),
+                                "-af",
+                                f"atempo={clamped:.3f}",
+                                "-ar",
+                                str(sr),
+                                "-ac",
+                                "1",
+                                str(out_wav),
+                            ],
+                            capture_output=True,
+                            timeout=15,
+                        )
+                        if proc.returncode == 0 and out_wav.exists():
+                            with wave.open(str(out_wav), "rb") as wf:
+                                raw = wf.readframes(wf.getnframes())
+                            arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32767.0
+                except Exception as exc:
+                    logger.debug("atempo o'tkazib yuborildi: %s", exc)
+
+        if abs(gain_db) >= 0.1:
+            factor = float(10.0 ** (gain_db / 20.0))
+            arr = np.clip(arr * factor, -1.0, 1.0)
+        return arr
+
     def _synthesize_chatterbox(
         self,
         text,
@@ -491,29 +724,43 @@ class UzbekVoiceEngine:
         elif self.default_reference and self.default_reference.exists():
             ref = self.default_reference
 
-        chunks = split_text(text)
-        if not chunks:
+        segments = parse_expressive_segments(
+            text,
+            base_exaggeration=exaggeration,
+            base_cfg_weight=cfg_weight,
+            base_temperature=temperature,
+        )
+        chunk_plan: List[tuple[str, TextSegment, bool]] = []
+        for seg in segments:
+            seg_chunks = split_text(seg.text)
+            for idx_in_seg, ch in enumerate(seg_chunks):
+                chunk_plan.append((ch, seg, idx_in_seg == 0))
+
+        if not chunk_plan:
             raise ValueError("Matn bo'sh bo'lishi mumkin emas.")
 
         sr = int(getattr(self.model, "sr", 24000))
         pause = np.zeros(int(sr * CHUNK_PAUSE_SEC), dtype=np.float32)
         parts = []
+        last_exag: Optional[float] = None
 
         with self._lock:
-            for i, chunk in enumerate(chunks):
+            for i, (chunk, seg, is_seg_start) in enumerate(chunk_plan):
                 if ref is None and getattr(self.model, "conds", None) is None:
                     raise RuntimeError("Ovoz namunasi kerak (standart ovoz mavjud emas).")
 
                 base_kwargs = dict(
-                    exaggeration=exaggeration,
-                    cfg_weight=cfg_weight,
-                    temperature=float(temperature),
+                    exaggeration=float(seg.exaggeration),
+                    cfg_weight=float(seg.cfg_weight),
+                    temperature=float(seg.temperature),
                     repetition_penalty=float(repetition_penalty),
                     min_p=float(min_p),
                     top_p=float(top_p),
                 )
-                if ref is not None and i == 0:
-                    base_kwargs["audio_prompt_path"] = str(ref)  # keyingi bo'laklar conds'ni qayta ishlatadi
+                # Birinchi bo'lakda yoki ohang (exaggeration) o'zgarganda conds qayta hisoblanadi
+                if ref is not None and (i == 0 or last_exag != seg.exaggeration):
+                    base_kwargs["audio_prompt_path"] = str(ref)
+                    last_exag = seg.exaggeration
 
                 arr = self._generate_chunk(chunk, base_kwargs, sr, seed=(seed + i if seed is not None else None))
 
@@ -529,10 +776,15 @@ class UzbekVoiceEngine:
                         arr = retry_arr
 
                 arr = _trim_silence(arr, sr)
+                arr = self._apply_tempo_and_gain(arr, sr, speed=seg.speed, gain_db=seg.gain_db)
                 arr = _apply_edge_fades(arr, sr)
                 if arr.size:
                     if parts:
-                        parts.append(pause)
+                        extra_pause = seg.lead_pause_sec if is_seg_start else 0.0
+                        if extra_pause > 0:
+                            parts.append(np.zeros(int(sr * (CHUNK_PAUSE_SEC + extra_pause)), dtype=np.float32))
+                        else:
+                            parts.append(pause)
                     parts.append(arr)
             self._free_memory()
 
@@ -544,7 +796,7 @@ class UzbekVoiceEngine:
             "sample_rate": sr,
             "duration": round(full.size / sr, 2),
             "engine": "chatterbox" if self.status.variant == "uzbek" else "chatterbox-base",
-            "chunks": len(chunks),
+            "chunks": len(chunk_plan),
         }
 
     def _generate_chunk(self, chunk: str, kwargs: dict, sr: int, seed: Optional[int]):
@@ -559,14 +811,16 @@ class UzbekVoiceEngine:
         return wav.squeeze().detach().cpu().numpy().astype(np.float32)
 
     @staticmethod
-    def _synthesize_demo(text: str, output_path: Path, exaggeration: float = 0.5) -> dict:
+    def _synthesize_demo(text: str, output_path: Path, exaggeration: float = DEFAULT_EXAGGERATION) -> dict:
+        segments = parse_expressive_segments(text, base_exaggeration=exaggeration)
+        clean_text = " ".join(seg.text for seg in segments) or text
         sample_rate = 24000
-        words = max(1, len(text.split()))
+        words = max(1, len(clean_text.split()))
         duration = min(30.0, max(1.8, words * 0.42))
         total_samples = int(sample_rate * duration)
 
         syllable_rate = 3.6 + exaggeration * 1.4
-        base_freq = 165.0 + (sum(ord(c) for c in text[:16]) % 55)
+        base_freq = 165.0 + (sum(ord(c) for c in clean_text[:16]) % 55)
 
         frames = bytearray()
         for i in range(total_samples):
@@ -591,4 +845,4 @@ class UzbekVoiceEngine:
             wf.setframerate(sample_rate)
             wf.writeframes(bytes(frames))
 
-        return {"sample_rate": sample_rate, "duration": round(duration, 2), "engine": "demo", "chunks": 1}
+        return {"sample_rate": sample_rate, "duration": round(duration, 2), "engine": "demo", "chunks": max(1, len(segments))}
