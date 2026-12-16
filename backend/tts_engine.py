@@ -178,11 +178,15 @@ def parse_expressive_segments(
     normalized = re.sub(r"[“”«»]", '"', text)
     segments: List[TextSegment] = []
 
-    quote_pattern = re.compile(r'"([^"]+)"')
+    def _has_alnum(s: str) -> bool:
+        return bool(re.search(r"[^\W_]", s))
+
+    # [^"]* bo'sh qo'shtirnoqlarni ("") ham yutib yuboradi va keyingi qo'shtirnoqlarni siljitmaydi
+    quote_pattern = re.compile(r'"([^"]*)"')
     pos = 0
     for match in quote_pattern.finditer(normalized):
-        before = normalized[pos : match.start()].strip()
-        if before:
+        before = normalized[pos : match.start()].replace('"', "").strip()
+        if before and _has_alnum(before):
             segments.append(
                 TextSegment(
                     text=before,
@@ -198,7 +202,7 @@ def parse_expressive_segments(
         if tag_match:
             emotion_tag = tag_match.group(1).strip()
             spoken = inner[: tag_match.start()].strip()
-            if spoken:
+            if spoken and _has_alnum(spoken):
                 prof = _resolve_emotion_profile(emotion_tag)
                 segments.append(
                     TextSegment(
@@ -215,7 +219,7 @@ def parse_expressive_segments(
                 )
         else:
             # Oddiy qo'shtirnoq: qo'shimcha ohang/hayajonsiz, faqat aniq urg'u
-            if inner:
+            if inner and _has_alnum(inner):
                 segments.append(
                     TextSegment(
                         text=inner,
@@ -230,17 +234,39 @@ def parse_expressive_segments(
                 )
         pos = match.end()
 
-    tail = normalized[pos:].strip()
-    if tail:
-        segments.append(
-            TextSegment(
-                text=tail,
-                kind="plain",
-                exaggeration=base_exaggeration,
-                cfg_weight=base_cfg_weight,
-                temperature=base_temperature,
+    raw_tail = normalized[pos:].strip()
+    if raw_tail:
+        had_unmatched_quote = '"' in raw_tail
+        tail = raw_tail.replace('"', "").strip()
+        tag_match = re.search(r"\[\s*([^\[\]]+?)\s*\]\s*$", tail) if had_unmatched_quote else None
+        if tag_match:
+            emotion_tag = tag_match.group(1).strip()
+            spoken = tail[: tag_match.start()].strip()
+            if spoken and _has_alnum(spoken):
+                prof = _resolve_emotion_profile(emotion_tag)
+                segments.append(
+                    TextSegment(
+                        text=spoken,
+                        kind="emotion",
+                        emotion=emotion_tag,
+                        exaggeration=prof["exaggeration"],
+                        cfg_weight=prof["cfg_weight"],
+                        temperature=prof["temperature"],
+                        speed=prof["speed"],
+                        gain_db=prof["gain_db"],
+                        lead_pause_sec=0.06,
+                    )
+                )
+        elif tail and _has_alnum(tail):
+            segments.append(
+                TextSegment(
+                    text=tail,
+                    kind="plain",
+                    exaggeration=base_exaggeration,
+                    cfg_weight=base_cfg_weight,
+                    temperature=base_temperature,
+                )
             )
-        )
 
     return segments
 
@@ -256,11 +282,21 @@ def _normalize_uzbek_text(text: str) -> str:
     text = re.sub(r"[—–]", "-", text)
     # Emoji va tokenizer'da bo'lmagan maxsus belgilarni tozalash (harf, raqam, bo'shliq va asosiy tinish belgilari qoladi)
     text = re.sub(r"[^\w\s'.,!?;:\-…()]", " ", text)
+    # Qavslarni bo'shliqqa almashtirish (bo'sh qavs bo'laklarini oldini olish)
+    text = re.sub(r"[()]", " ", text)
+    # Ko'p nuqta / ellipsisni bitta nuqtaga keltirish (Chatterbox punc_norm '...' -> ', ' buzilishini oldini oladi)
+    text = re.sub(r"…|\.{2,}", ".", text)
+    # Tinish belgisidan oldingi ortiqcha bo'shliqlarni olib tashlash
+    text = re.sub(r"\s+([.!?,;:])", r"\1", text)
+    # Aralash va takroriy tinish belgilarini tozalash ("Salomat!...", "Nima?!", "Salom,,")
+    text = re.sub(r"([!?])[.,!?;:]+", r"\1", text)
+    text = re.sub(r"[.,;:]+([!?])", r"\1", text)
+    text = re.sub(r"([.,;:])[.,;:]+", r"\1", text)
     # Tinish belgisidan keyin bo'shliq tushib qolgan bo'lsa qo'shish (masalan: "yaratildi.Qachon", "deppan.Darsda")
     # Raqamlar orasidagi nuqta/vergulga (3.14, 10,5) tegmaydi.
-    text = re.sub(r"([.!?,;:…])(?=[^\W\d_])", r"\1 ", text)
-    # Tinish belgisidan oldingi ortiqcha bo'shliqlarni olib tashlash
-    text = re.sub(r"\s+([.!?,;:…])", r"\1", text)
+    text = re.sub(r"([.!?,;:])(?=[^\W\d_])", r"\1 ", text)
+    # Boshidagi yolg'iz tinish belgilarini olib tashlash
+    text = re.sub(r"^[\s.,!?;:\-]+", "", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -294,6 +330,10 @@ def _pack_parts(parts: List[str], max_chars: int, hard_split: bool = False) -> L
     return packed
 
 
+def _alnum_count(text: str) -> int:
+    return len(re.findall(r"[^\W_]", text))
+
+
 def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> List[str]:
     """Matnni gaplarga, uzun gaplarni esa vergul/bo'shliq bo'yicha <=90 belgili bo'laklarga ajratadi.
 
@@ -306,7 +346,7 @@ def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> List[str]:
     max_chars = max(20, int(max_chars))
     sentences = [
         s.strip()
-        for s in re.split(r"(?<=[.!?…])\s+|(?<=[.!?…])(?=[\"'»”)])", text)
+        for s in re.split(r"(?<=[.!?])\s+|(?<=[.!?])(?=[\"'»”)])", text)
         if s.strip()
     ]
 
@@ -330,7 +370,27 @@ def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> List[str]:
                 raw_chunks.extend(_pack_parts(part.split(), max_chars, hard_split=True))
 
     # Faqat tinish belgilaridan iborat bo'laklarni olib tashlash (0-token xatosini oldini oladi)
-    chunks = [c for c in raw_chunks if re.search(r"[^\W_]", c)]
+    chunks = [c for c in raw_chunks if _alnum_count(c) > 0]
+
+    # <2 harf/raqamli juda qisqa bo'laklarni ("1.", "A.") qo'shni bo'lakka birlashtirish
+    if len(chunks) > 1:
+        merged: List[str] = []
+        i = 0
+        while i < len(chunks):
+            cur = chunks[i]
+            if _alnum_count(cur) < 2:
+                if i + 1 < len(chunks) and len(cur) + 1 + len(chunks[i + 1]) <= max_chars + 15:
+                    chunks[i + 1] = f"{cur} {chunks[i + 1]}"
+                    i += 1
+                    continue
+                if merged and len(merged[-1]) + 1 + len(cur) <= max_chars + 15:
+                    merged[-1] = f"{merged[-1]} {cur}"
+                    i += 1
+                    continue
+            merged.append(cur)
+            i += 1
+        chunks = merged
+
     return chunks
 
 
@@ -741,12 +801,11 @@ class UzbekVoiceEngine:
                 chunk_plan.append((ch, seg, idx_in_seg == 0))
 
         if not chunk_plan:
-            raise ValueError("Matn bo'sh bo'lishi mumkin emas.")
+            raise ValueError("O'qiladigan matn topilmadi.")
 
         sr = int(getattr(self.model, "sr", 24000))
         pause = np.zeros(int(sr * CHUNK_PAUSE_SEC), dtype=np.float32)
         parts = []
-        last_exag: Optional[float] = None
 
         with self._lock:
             for i, (chunk, seg, is_seg_start) in enumerate(chunk_plan):
@@ -761,16 +820,23 @@ class UzbekVoiceEngine:
                     min_p=float(min_p),
                     top_p=float(top_p),
                 )
-                # Birinchi bo'lakda yoki ohang (exaggeration) o'zgarganda conds qayta hisoblanadi
-                if ref is not None and (i == 0 or last_exag != seg.exaggeration):
+                # Birinchi bo'lakda (yoki conds yo'q bo'lsa) ovoz namunasi yuklanadi;
+                # ChatterboxTTS.generate exaggeration o'zgarsa emotion_adv'ni o'zi yangilaydi.
+                if ref is not None and (i == 0 or getattr(self.model, "conds", None) is None):
                     base_kwargs["audio_prompt_path"] = str(ref)
-                    last_exag = seg.exaggeration
+
+                simplified_chunk = re.sub(r"\s+", " ", re.sub(r"[^\w\s']", " ", chunk)).strip()
+                if simplified_chunk:
+                    simplified_chunk = f"{simplified_chunk}."
+                else:
+                    simplified_chunk = chunk
 
                 arr = np.zeros(0, dtype=np.float32)
                 last_err: Optional[Exception] = None
                 attempts = [
-                    (base_kwargs, seed + i if seed is not None else None),
+                    (chunk, base_kwargs, seed + i if seed is not None else None),
                     (
+                        chunk,
                         {
                             **base_kwargs,
                             "temperature": max(0.80, float(seg.temperature)),
@@ -779,45 +845,61 @@ class UzbekVoiceEngine:
                         seed + i + 1000 if seed is not None else None,
                     ),
                     (
+                        chunk,
                         {
                             **base_kwargs,
                             "exaggeration": max(0.35, float(seg.exaggeration)),
                             "cfg_weight": 0.50,
                             "temperature": 0.85,
-                            "repetition_penalty": 2.4,
+                            "repetition_penalty": 2.2,
                         },
                         seed + i + 2000 if seed is not None else None,
                     ),
                     (
+                        chunk,
                         {
                             **base_kwargs,
                             "exaggeration": 0.50,
                             "cfg_weight": 0.0,
-                            "temperature": 0.90,
-                            "repetition_penalty": 1.5,
+                            "temperature": 0.88,
+                            "repetition_penalty": 2.0,
                             "min_p": 0.0,
+                            "top_p": 1.0,
                         },
                         seed + i + 3000 if seed is not None else None,
                     ),
+                    (
+                        simplified_chunk,
+                        {
+                            **base_kwargs,
+                            "exaggeration": 0.50,
+                            "cfg_weight": 0.0,
+                            "temperature": 0.85,
+                            "repetition_penalty": 2.0,
+                            "min_p": 0.0,
+                            "top_p": 1.0,
+                        },
+                        seed + i + 4000 if seed is not None else None,
+                    ),
                 ]
-                for attempt_idx, (kw, s) in enumerate(attempts):
+                for attempt_idx, (chunk_text, kw, s) in enumerate(attempts):
                     if attempt_idx > 0 and getattr(self.model, "conds", None) is not None:
                         kw = {k: v for k, v in kw.items() if k != "audio_prompt_path"}
                     elif ref is not None and getattr(self.model, "conds", None) is None:
                         kw = {**kw, "audio_prompt_path": str(ref)}
                     try:
-                        cand = self._generate_chunk(chunk, kw, sr, seed=s)
-                        if cand.size >= int(sr * 0.12) or len(chunk) < 8:
+                        cand = self._generate_chunk(chunk_text, kw, sr, seed=s)
+                        if cand.size >= int(sr * 0.12) or (len(chunk_text) < 8 and cand.size > 0):
                             arr = cand
                             break
                         if cand.size > arr.size:
                             arr = cand
-                    except RuntimeError as exc:
+                    except (RuntimeError, ValueError, IndexError) as exc:
                         last_err = exc
                         logger.warning(
                             "Bo'lak #%d (%r) sintezida xato (urinish %d/%d): %s",
                             i + 1,
-                            chunk[:30],
+                            chunk_text[:30],
                             attempt_idx + 1,
                             len(attempts),
                             exc,
@@ -863,7 +945,10 @@ class UzbekVoiceEngine:
     @staticmethod
     def _synthesize_demo(text: str, output_path: Path, exaggeration: float = DEFAULT_EXAGGERATION) -> dict:
         segments = parse_expressive_segments(text, base_exaggeration=exaggeration)
-        clean_text = " ".join(seg.text for seg in segments) or text
+        chunks = [ch for seg in segments for ch in split_text(seg.text)]
+        if not chunks:
+            raise ValueError("O'qiladigan matn topilmadi.")
+        clean_text = " ".join(chunks)
         sample_rate = 24000
         words = max(1, len(clean_text.split()))
         duration = min(30.0, max(1.8, words * 0.42))

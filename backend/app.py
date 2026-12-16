@@ -64,13 +64,38 @@ def _write_json(path: Path, data: list[dict]) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _convert_to_wav_if_needed(src_path: Path, dst_path: Path) -> Path:
-    """Convert uploaded audio (mp3/ogg/webm/m4a) to 24kHz mono WAV using ffmpeg if available."""
-    if src_path.suffix.lower() == ".wav":
-        if src_path != dst_path:
-            shutil.copyfile(src_path, dst_path)
-        return dst_path
+def _trim_reference_wav_silence(wav_path: Path) -> None:
+    """Reference WAV boshidagi va oxiridagi ortiqcha sukunatni ehtiyotkorlik bilan qirqadi."""
+    try:
+        import numpy as np
+        from backend.tts_engine import _trim_silence, _write_wav_mono16
 
+        with wave.open(str(wav_path), "rb") as wf:
+            if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+                return
+            sr = wf.getframerate()
+            n_frames = wf.getnframes()
+            if sr <= 0 or n_frames < int(sr * 1.0):
+                return
+            raw = wf.readframes(n_frames)
+        arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32767.0
+        trimmed = _trim_silence(
+            arr,
+            sr,
+            rms_floor=0.004,
+            rel_thresh=0.015,
+            keep_lead_sec=0.10,
+            keep_trail_sec=0.15,
+        )
+        # Qirqilgandan keyin yetarli ovoz qolsagina yozamiz (juda sokin audio yo'qolmasligi uchun)
+        if trimmed.size >= int(sr * 0.8) and trimmed.size < arr.size:
+            _write_wav_mono16(wav_path, trimmed, sr)
+    except Exception as exc:
+        logger.debug("Reference WAV silence trim o'tkazib yuborildi: %s", exc)
+
+
+def _convert_to_wav_if_needed(src_path: Path, dst_path: Path) -> Path:
+    """Convert any uploaded audio (including wav/mp3/ogg/webm/m4a/flac) to clean 24kHz mono 16-bit PCM WAV."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin:
         cmd = [
@@ -82,14 +107,25 @@ def _convert_to_wav_if_needed(src_path: Path, dst_path: Path) -> Path:
             "1",
             "-ar",
             "24000",
+            "-c:a",
+            "pcm_s16le",
             str(dst_path),
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode == 0 and dst_path.exists():
-            src_path.unlink(missing_ok=True)
+        if proc.returncode == 0 and dst_path.exists() and dst_path.stat().st_size > 44:
+            if src_path != dst_path:
+                src_path.unlink(missing_ok=True)
+            _trim_reference_wav_silence(dst_path)
             return dst_path
+        dst_path.unlink(missing_ok=True)
 
-    # Keep original file if ffmpeg is unavailable
+    # Fallback if ffmpeg is unavailable or failed
+    if src_path.suffix.lower() == ".wav":
+        if src_path != dst_path:
+            shutil.move(str(src_path), str(dst_path))
+        _trim_reference_wav_silence(dst_path)
+        return dst_path
+
     return src_path
 
 
@@ -148,6 +184,9 @@ async def upload_voice(
     raw_path.write_bytes(content)
     final_path = _convert_to_wav_if_needed(raw_path, wav_path)
     duration = _get_wav_duration(final_path)
+    if duration is not None and duration < 0.1:
+        final_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Audio fayl bo'sh yoki buzilgan (davomiyligi 0 soniya).")
 
     voice_entry = {
         "id": voice_id,
@@ -219,6 +258,8 @@ def synthesize(
             exaggeration=exaggeration,
             cfg_weight=cfg_weight,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Synthesis failed")
         raise HTTPException(status_code=500, detail=f"Audio yaratishda xatolik: {exc}") from exc
