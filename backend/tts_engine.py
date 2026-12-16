@@ -43,10 +43,10 @@ UZBEK_T3_FILENAME = os.getenv("UZBEK_T3_FILENAME", "t3_finetuned_merged.safetens
 UZBEK_VOCAB_SIZE = 2454
 MAX_CHUNK_CHARS = int(os.getenv("TTS_MAX_CHUNK_CHARS", "90"))
 CHUNK_PAUSE_SEC = 0.15
-# Oddiy, sokin va barqaror o'zbekcha talaffuz uchun standart qiymatlar
-DEFAULT_EXAGGERATION = 0.20
-DEFAULT_CFG_WEIGHT = 0.65
-DEFAULT_TEMPERATURE = 0.55
+# Tabiiy ohang va yuqori ovoz o'xshashligi (75-85%) uchun muvozanatli qiymatlar
+DEFAULT_EXAGGERATION = 0.35
+DEFAULT_CFG_WEIGHT = 0.50
+DEFAULT_TEMPERATURE = 0.78
 # TRAINING.md / inference.py: repetition_penalty < 2.0 triggers AlignmentStreamAnalyzer early-EOS truncation.
 DEFAULT_REPETITION_PENALTY = 2.0
 DEFAULT_MIN_P = 0.05
@@ -762,18 +762,48 @@ class UzbekVoiceEngine:
                     base_kwargs["audio_prompt_path"] = str(ref)
                     last_exag = seg.exaggeration
 
-                arr = self._generate_chunk(chunk, base_kwargs, sr, seed=(seed + i if seed is not None else None))
-
-                # Agar early-EOS sababli juda qisqa/bo'sh audio chiqsa, yuqoriroq repetition_penalty bilan 1 marta qayta urinamiz
-                if arr.size < int(sr * 0.12) and len(chunk) >= 8:
-                    retry_kwargs = dict(base_kwargs)
-                    retry_kwargs.pop("audio_prompt_path", None)
-                    retry_kwargs["repetition_penalty"] = max(float(repetition_penalty), 2.0) + 0.2
-                    retry_arr = self._generate_chunk(
-                        chunk, retry_kwargs, sr, seed=(seed + i + 1000 if seed is not None else None)
-                    )
-                    if retry_arr.size > arr.size:
-                        arr = retry_arr
+                arr = np.zeros(0, dtype=np.float32)
+                last_err: Optional[Exception] = None
+                attempts = [
+                    (base_kwargs, seed + i if seed is not None else None),
+                    (
+                        {
+                            **{k: v for k, v in base_kwargs.items() if k != "audio_prompt_path"},
+                            "temperature": max(0.80, float(seg.temperature)),
+                            "repetition_penalty": max(float(repetition_penalty), 2.0) + 0.2,
+                        },
+                        seed + i + 1000 if seed is not None else None,
+                    ),
+                    (
+                        {
+                            **{k: v for k, v in base_kwargs.items() if k != "audio_prompt_path"},
+                            "exaggeration": max(0.35, float(seg.exaggeration)),
+                            "cfg_weight": 0.50,
+                            "temperature": 0.85,
+                            "repetition_penalty": 2.4,
+                        },
+                        seed + i + 2000 if seed is not None else None,
+                    ),
+                ]
+                for attempt_idx, (kw, s) in enumerate(attempts):
+                    try:
+                        cand = self._generate_chunk(chunk, kw, sr, seed=s)
+                        if cand.size >= int(sr * 0.12) or len(chunk) < 8:
+                            arr = cand
+                            break
+                        if cand.size > arr.size:
+                            arr = cand
+                    except RuntimeError as exc:
+                        last_err = exc
+                        logger.warning(
+                            "Bo'lak #%d sintezida xato (urinish %d/%d): %s",
+                            i + 1,
+                            attempt_idx + 1,
+                            len(attempts),
+                            exc,
+                        )
+                if arr.size == 0 and last_err is not None:
+                    raise last_err
 
                 arr = _trim_silence(arr, sr)
                 arr = self._apply_tempo_and_gain(arr, sr, speed=seg.speed, gain_db=seg.gain_db)

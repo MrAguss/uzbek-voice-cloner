@@ -190,8 +190,8 @@ def get_voice_file(filename: str):
 def synthesize(
     text: str = Form(..., min_length=1, max_length=2000),
     voice_id: Optional[str] = Form(None),
-    exaggeration: float = Form(0.20),
-    cfg_weight: float = Form(0.65),
+    exaggeration: float = Form(0.35),
+    cfg_weight: float = Form(0.50),
 ):
     reference_path: Optional[Path] = None
     voice_name = "Standart ovoz"
