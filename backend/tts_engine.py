@@ -254,6 +254,8 @@ def _normalize_uzbek_text(text: str) -> str:
     # Qo'shtirnoqlarni olib tashlash va tirelarni standartlashtirish
     text = re.sub(r'[“”«»"]', "", text)
     text = re.sub(r"[—–]", "-", text)
+    # Emoji va tokenizer'da bo'lmagan maxsus belgilarni tozalash (harf, raqam, bo'shliq va asosiy tinish belgilari qoladi)
+    text = re.sub(r"[^\w\s'.,!?;:\-…()]", " ", text)
     # Tinish belgisidan keyin bo'shliq tushib qolgan bo'lsa qo'shish (masalan: "yaratildi.Qachon", "deppan.Darsda")
     # Raqamlar orasidagi nuqta/vergulga (3.14, 10,5) tegmaydi.
     text = re.sub(r"([.!?,;:…])(?=[^\W\d_])", r"\1 ", text)
@@ -308,10 +310,10 @@ def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> List[str]:
         if s.strip()
     ]
 
-    chunks: List[str] = []
+    raw_chunks: List[str] = []
     for sent in sentences:
         if len(sent) <= max_chars:
-            chunks.append(sent)
+            raw_chunks.append(sent)
             continue
 
         # Uzun gap: avval vergul / nuqta-vergul / ikki nuqta / tire bo'yicha
@@ -323,10 +325,12 @@ def split_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> List[str]:
         packed_clauses = _pack_parts(clause_parts, max_chars, hard_split=False)
         for part in packed_clauses:
             if len(part) <= max_chars:
-                chunks.append(part)
+                raw_chunks.append(part)
             else:
-                chunks.extend(_pack_parts(part.split(), max_chars, hard_split=True))
+                raw_chunks.extend(_pack_parts(part.split(), max_chars, hard_split=True))
 
+    # Faqat tinish belgilaridan iborat bo'laklarni olib tashlash (0-token xatosini oldini oladi)
+    chunks = [c for c in raw_chunks if re.search(r"[^\W_]", c)]
     return chunks
 
 
@@ -768,7 +772,7 @@ class UzbekVoiceEngine:
                     (base_kwargs, seed + i if seed is not None else None),
                     (
                         {
-                            **{k: v for k, v in base_kwargs.items() if k != "audio_prompt_path"},
+                            **base_kwargs,
                             "temperature": max(0.80, float(seg.temperature)),
                             "repetition_penalty": max(float(repetition_penalty), 2.0) + 0.2,
                         },
@@ -776,7 +780,7 @@ class UzbekVoiceEngine:
                     ),
                     (
                         {
-                            **{k: v for k, v in base_kwargs.items() if k != "audio_prompt_path"},
+                            **base_kwargs,
                             "exaggeration": max(0.35, float(seg.exaggeration)),
                             "cfg_weight": 0.50,
                             "temperature": 0.85,
@@ -784,8 +788,23 @@ class UzbekVoiceEngine:
                         },
                         seed + i + 2000 if seed is not None else None,
                     ),
+                    (
+                        {
+                            **base_kwargs,
+                            "exaggeration": 0.50,
+                            "cfg_weight": 0.0,
+                            "temperature": 0.90,
+                            "repetition_penalty": 1.5,
+                            "min_p": 0.0,
+                        },
+                        seed + i + 3000 if seed is not None else None,
+                    ),
                 ]
                 for attempt_idx, (kw, s) in enumerate(attempts):
+                    if attempt_idx > 0 and getattr(self.model, "conds", None) is not None:
+                        kw = {k: v for k, v in kw.items() if k != "audio_prompt_path"}
+                    elif ref is not None and getattr(self.model, "conds", None) is None:
+                        kw = {**kw, "audio_prompt_path": str(ref)}
                     try:
                         cand = self._generate_chunk(chunk, kw, sr, seed=s)
                         if cand.size >= int(sr * 0.12) or len(chunk) < 8:
@@ -796,8 +815,9 @@ class UzbekVoiceEngine:
                     except RuntimeError as exc:
                         last_err = exc
                         logger.warning(
-                            "Bo'lak #%d sintezida xato (urinish %d/%d): %s",
+                            "Bo'lak #%d (%r) sintezida xato (urinish %d/%d): %s",
                             i + 1,
+                            chunk[:30],
                             attempt_idx + 1,
                             len(attempts),
                             exc,
